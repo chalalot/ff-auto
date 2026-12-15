@@ -37,7 +37,7 @@ PyJWT
 
 # Database
 psycopg2-binary
-sqlalchemy>=2.0
+sqlalchemy>=2.0,<2.1
 alembic>=1.13
 
 # Hugging Face
