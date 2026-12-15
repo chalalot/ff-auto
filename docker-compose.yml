@@ -1,20 +1,39 @@
 version: '3.8'
 
 services:
+  postgres:
+    image: postgres:16
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-ffauto}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-ffauto}
+      - POSTGRES_DB=${POSTGRES_DB:-ffauto}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - ff-shared-net
+    restart: unless-stopped
+
   backend:
     build:
       context: .
       dockerfile: Dockerfile.backend
     command: uvicorn backend.main:app --host 0.0.0.0 --port 8000
     ports:
-      - "8000:8000"
+      - "${BACKEND_PORT:-8000}:8000"
     volumes:
       - ./Sorted:/app/Sorted
       - ./processed:/app/processed
       - ./results:/app/results
       - ./prompts:/app/prompts
-      - ./image_logs.db:/app/image_logs.db
-      - ./evaluations.db:/app/evaluations.db
+      # Workflow graphs are read fresh from disk per request/dispatch, so
+      # mounting them makes edits live without a rebuild. Also baked into the
+      # image (Dockerfile.backend) so the app still starts without mounts.
+      - ./workflows:/app/workflows
       - ./soulie-gcp-bucket.json:/app/soulie-gcp-bucket.json:ro
       - ./ff-auto-drive.json:/app/ff-auto-drive.json:ro
       # Archive: read-only mounts from other server environments
@@ -33,13 +52,16 @@ services:
     networks:
       - ff-shared-net
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   frontend:
     build:
       context: .
       dockerfile: Dockerfile.frontend
     ports:
-      - "3000:80"
+      - "${FRONTEND_PORT:-3000}:80"
     depends_on:
       - backend
     networks:
@@ -56,8 +78,8 @@ services:
       - ./processed:/app/processed
       - ./results:/app/results
       - ./prompts:/app/prompts
-      - ./image_logs.db:/app/image_logs.db
-      - ./evaluations.db:/app/evaluations.db
+      # Dispatch re-reads the graph here — keep in step with the backend mount.
+      - ./workflows:/app/workflows
       - ./soulie-gcp-bucket.json:/app/soulie-gcp-bucket.json:ro
       - ./ff-auto-drive.json:/app/ff-auto-drive.json:ro
     env_file:
@@ -70,7 +92,10 @@ services:
       - ff-shared-net
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_started
+      postgres:
+        condition: service_healthy
 
   video_worker:
     build:
@@ -90,7 +115,13 @@ services:
       - ff-shared-net
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
 
 networks:
   ff-shared-net:

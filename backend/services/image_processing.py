@@ -19,6 +19,7 @@ from celery.result import AsyncResult
 
 from backend.config import GlobalConfig
 from backend.celery_app import celery_app
+from backend.database.pipeline_runs_storage import PipelineRunsStorage
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,10 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 _ACTIVE_TASKS_SET = "ff_auto:active_tasks"   # Redis Set of task_ids
 _TASK_META_PREFIX = "ff_auto:task_meta:"     # Redis String (JSON) per task
 _TASK_META_TTL = 6 * 3600                    # 6 hours TTL
+# How long a crashed task stays listed. A direct ComfyUI run has no review row
+# to fall back on, so pruning it the instant it fails leaves the Generating tab
+# empty with no hint that anything went wrong.
+_FAILED_GRACE = 15 * 60
 
 
 def _redis_client() -> _redis.Redis:
@@ -107,45 +112,69 @@ class ImageProcessingService:
         self,
         image_path: str,
         persona: str,
-        workflow_type: str = "turbo",
+        workflow_type: str = "image_generation",
         vision_model: str = "gpt-4o",
         variation_count: int = 1,
-        strength: float = 0.8,
-        seed_strategy: str = "random",
-        base_seed: int = 0,
         width: int = 1024,
         height: int = 1600,
-        lora_name: str = "",
-        clip_model_type: str = "qwen_image",
         pipeline_type: str = "image.subject_environment",
         workflow_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
         workflow_name: Optional[str] = None,
+        project_id: Optional[str] = None,
+        member_id: Optional[str] = None,
         prepare: bool = True,
-    ) -> str:
+        brief: Optional[str] = None,
+    ) -> dict:
         """
         Prepare the image and dispatch a Celery task.
         Returns the Celery task_id.
         """
-        dest_path = self.prepare_image(image_path) if prepare else image_path
+        # Brief-only headless: no image → skip preparation, queue with a null source.
+        if not image_path:
+            dest_path = None
+        else:
+            dest_path = self.prepare_image(image_path) if prepare else image_path
+
+        run_id = None
+        try:
+            run_id = PipelineRunsStorage().create_run(
+                "image_to_prompt",
+                {
+                    "image_path": dest_path,
+                    "brief": brief,
+                    "persona": persona,
+                    "workflow_type": workflow_type,
+                    "vision_model": vision_model,
+                    "variation_count": variation_count,
+                    "width": width,
+                    "height": height,
+                    "pipeline_type": pipeline_type,
+                    "workflow_overrides": workflow_overrides or {},
+                    "workflow_name": workflow_name,
+                },
+                project_id,
+                member_id,
+            )
+        except Exception as e:
+            logger.warning("Could not create pipeline trace for %s: %s", dest_path, e)
 
         task = celery_app.send_task(
             "backend.tasks.process_image_task",
             kwargs={
                 "dest_image_path": dest_path,
+                "run_id": run_id,
+                "brief": brief,
                 "persona": persona,
                 "workflow_type": workflow_type,
                 "vision_model": vision_model,
                 "variation_count": variation_count,
-                "strength_model": strength,
-                "seed_strategy": seed_strategy,
-                "base_seed": base_seed,
                 "width": width,
                 "height": height,
-                "lora_name": lora_name,
-                "clip_model_type": clip_model_type,
                 "pipeline_type": pipeline_type,
                 "workflow_overrides": workflow_overrides or {},
                 "workflow_name": workflow_name,
+                "project_id": project_id,
+                "created_by_member_id": member_id,
             },
             queue="image",
         )
@@ -156,6 +185,7 @@ class ImageProcessingService:
             r = _redis_client()
             meta = json.dumps({
                 "image_path": dest_path,
+                "run_id": run_id,
                 "persona": persona,
                 "dispatched_at": time.time(),
             })
@@ -164,15 +194,64 @@ class ImageProcessingService:
         except Exception as e:
             logger.warning(f"Could not register task {task.id} in Redis: {e}")
 
-        return task.id
+        return {"task_id": task.id, "run_id": run_id}
 
-    def dispatch_batch(self, image_paths: List[str], **kwargs) -> List[str]:
+    def dispatch_batch(self, image_paths: List[str], **kwargs) -> List[dict]:
         """Dispatch processing for multiple images. Returns list of task IDs."""
-        task_ids = []
+        dispatches = []
         for path in image_paths:
-            task_id = self.dispatch_processing(image_path=path, **kwargs)
-            task_ids.append(task_id)
-        return task_ids
+            dispatches.append(self.dispatch_processing(image_path=path, **kwargs))
+        return dispatches
+
+    def dispatch_direct(
+        self,
+        image_paths: List[str],
+        workflow_name: str,
+        workflow_type: str,
+        prompt: Optional[str] = None,
+        workflow_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+        project_id: Optional[str] = None,
+        member_id: Optional[str] = None,
+    ) -> List[dict]:
+        """Dispatch one direct ComfyUI run per image — no prompt-writing agent.
+
+        Used by the Image Upscaler / Multiangle-Edit workflow types (and manual
+        prompts): the image goes to the LoadImage node, ``prompt`` to the
+        CLIPTextEncode node, everything else via ``workflow_overrides``.
+
+        No images at all is text-to-image: one run, ``image_path=None``, and the
+        prompt is the only input.
+        """
+        dispatches = []
+        for image_path in image_paths or [None]:
+            task = celery_app.send_task(
+                "backend.tasks.run_workflow_direct_task",
+                kwargs={
+                    "image_path": image_path,
+                    "workflow_name": workflow_name,
+                    "workflow_type": workflow_type,
+                    "prompt": prompt,
+                    "workflow_overrides": workflow_overrides or {},
+                    "project_id": project_id,
+                    "created_by_member_id": member_id,
+                },
+                queue="image",
+            )
+            logger.info(f"Dispatched direct workflow task {task.id} for {image_path}")
+            try:
+                r = _redis_client()
+                meta = json.dumps({
+                    "image_path": image_path,
+                    "workflow_name": workflow_name,
+                    "workflow_type": workflow_type,
+                    "dispatched_at": time.time(),
+                })
+                r.sadd(_ACTIVE_TASKS_SET, task.id)
+                r.setex(_TASK_META_PREFIX + task.id, _TASK_META_TTL, meta)
+            except Exception as e:
+                logger.warning(f"Could not register task {task.id} in Redis: {e}")
+            dispatches.append({"task_id": task.id})
+        return dispatches
 
     # ------------------------------------------------------------------
     # Task status
@@ -232,7 +311,8 @@ class ImageProcessingService:
     def get_active_tasks(self) -> List[dict]:
         """
         Return all tasks currently registered in Redis (dispatched but not yet
-        completed). Automatically prunes tasks that have reached a terminal state.
+        completed), plus recent failures so a crash is visible rather than silent.
+        Prunes tasks that have succeeded, and failures older than _FAILED_GRACE.
         Any user who calls this endpoint sees every running task, not just their own.
         """
         try:
@@ -248,13 +328,42 @@ class ImageProcessingService:
                 result = AsyncResult(tid, app=celery_app)
                 state = result.state
 
-                if state in ("SUCCESS", "FAILURE", "REVOKED"):
+                if state in ("SUCCESS", "REVOKED"):
                     # Prune from registry — task is done
                     r.srem(_ACTIVE_TASKS_SET, tid)
                     r.delete(_TASK_META_PREFIX + tid)
                     continue
 
                 meta_raw = r.get(_TASK_META_PREFIX + tid)
+
+                if state == "FAILURE":
+                    # Keep it listed for a grace window, stamping when it died on
+                    # first sight, so the Generating tab can show the error before
+                    # the row disappears.
+                    meta = json.loads(meta_raw) if meta_raw else {}
+                    failed_at = meta.get("failed_at")
+                    if failed_at is None:
+                        failed_at = time.time()
+                        meta["failed_at"] = failed_at
+                        r.setex(_TASK_META_PREFIX + tid, _TASK_META_TTL, json.dumps(meta))
+                    if time.time() - failed_at > _FAILED_GRACE:
+                        r.srem(_ACTIVE_TASKS_SET, tid)
+                        r.delete(_TASK_META_PREFIX + tid)
+                        continue
+                    # result.info is the exception itself, not the progress dict.
+                    tasks.append({
+                        "task_id": tid,
+                        "state": state,
+                        "status_message": str(result.info) or "Task failed",
+                        "progress": 0,
+                        "image_path": meta.get("image_path"),
+                        "run_id": meta.get("run_id"),
+                        "persona": meta.get("persona", ""),
+                        "dispatched_at": meta.get("dispatched_at"),
+                        "task_type": meta.get("task_type", "image_process"),
+                        "image_count": meta.get("image_count"),
+                    })
+                    continue
 
                 # Self-heal stale orphans: a task still PENDING after its
                 # metadata has expired (TTL 6h, vs. a ~1h max real poll time) was
@@ -275,6 +384,7 @@ class ImageProcessingService:
                     "status_message": info.get("status", ""),
                     "progress": info.get("progress", 0),
                     "image_path": meta.get("image_path"),
+                    "run_id": meta.get("run_id"),
                     "persona": meta.get("persona", ""),
                     "dispatched_at": meta.get("dispatched_at"),
                     "task_type": meta.get("task_type", "image_process"),
@@ -285,6 +395,25 @@ class ImageProcessingService:
 
         tasks.sort(key=lambda x: x.get("dispatched_at") or 0, reverse=True)
         return tasks
+
+    def dismiss_task(self, task_id: str) -> bool:
+        """Remove a stopped task from the registry. False if it was not listed.
+
+        Raises ValueError for a task that is still working — the registry is the
+        shared live view, so dropping a running task would blind every client to
+        it, and it has no other home to be recovered from.
+        """
+        r = _redis_client()
+        if not r.sismember(_ACTIVE_TASKS_SET, task_id):
+            return False
+
+        state = AsyncResult(task_id, app=celery_app).state
+        if state not in ("SUCCESS", "FAILURE", "REVOKED"):
+            raise ValueError(f"task is still {state.lower()}")
+
+        r.srem(_ACTIVE_TASKS_SET, task_id)
+        r.delete(_TASK_META_PREFIX + task_id)
+        return True
 
     # ------------------------------------------------------------------
     # Reference image library (processed/ directory)

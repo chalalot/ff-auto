@@ -8,6 +8,8 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.api import (
     workspace,
+    workflows as workflows_module,
+    exports as exports_module,
     gallery,
     config_routes,
     monitor,
@@ -15,7 +17,13 @@ from backend.api import (
     archive as archive_module,
     evaluations as evaluations_module,
     analysis as analysis_module,
+    review as review_module,
+    members as members_module,
+    projects as projects_module,
+    uploads as uploads_module,
+    pipeline_runs as pipeline_runs_module,
 )
+from backend.database.engine import assert_database_ready
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s — %(message)s")
 logger = logging.getLogger(__name__)
@@ -23,6 +31,8 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Fail fast if the DB is unreachable or not migrated to alembic head.
+    assert_database_ready()
     logger.info("ff-auto backend starting up")
     yield
     logger.info("ff-auto backend shutting down")
@@ -45,7 +55,11 @@ app.add_middleware(
 )
 
 # API routers
+# workspace, workflows, and exports share the /api/workspace prefix: they were
+# one module and every existing URL is preserved across the split.
 app.include_router(workspace.router, prefix="/api/workspace", tags=["workspace"])
+app.include_router(workflows_module.router, prefix="/api/workspace", tags=["workflows"])
+app.include_router(exports_module.router, prefix="/api/workspace", tags=["exports"])
 app.include_router(gallery.router, prefix="/api/gallery", tags=["gallery"])
 app.include_router(config_routes.router, prefix="/api/config", tags=["config"])
 app.include_router(monitor.router, prefix="/api/monitor", tags=["monitor"])
@@ -53,6 +67,15 @@ app.include_router(video_module.router, prefix="/api/video", tags=["video"])
 app.include_router(archive_module.router, prefix="/api/archive", tags=["archive"])
 app.include_router(evaluations_module.router, prefix="/api/evaluations", tags=["evaluations"])
 app.include_router(analysis_module.router, prefix="/api/analysis", tags=["analysis"])
+app.include_router(review_module.router, prefix="/api/review", tags=["review"])
+app.include_router(members_module.router, prefix="/api/members", tags=["members"])
+app.include_router(projects_module.router, prefix="/api/projects", tags=["projects"])
+app.include_router(uploads_module.router, prefix="/api/uploads", tags=["uploads"])
+app.include_router(
+    pipeline_runs_module.router,
+    prefix="/api/pipeline-runs",
+    tags=["pipeline-runs"],
+)
 
 
 @app.get("/health")

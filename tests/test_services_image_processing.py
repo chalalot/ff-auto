@@ -72,12 +72,27 @@ def test_dispatch_processing_returns_task_id(svc, _temp_dirs):
     mock_task = MagicMock()
     mock_task.id = "test-celery-task-id"
 
-    with patch("backend.celery_app.celery_app.send_task", return_value=mock_task):
-        task_id = svc.dispatch_processing(
+    with patch("backend.celery_app.celery_app.send_task", return_value=mock_task), \
+         patch("backend.services.image_processing.PipelineRunsStorage") as trace_storage:
+        trace_storage.return_value.create_run.return_value = "run-1"
+        dispatch = svc.dispatch_processing(
             image_path=str(src),
             persona="Jennie",
         )
-    assert task_id == "test-celery-task-id"
+    assert dispatch == {"task_id": "test-celery-task-id", "run_id": "run-1"}
+
+
+def test_dispatch_processing_threads_brief_to_task_kwargs(svc, _temp_dirs):
+    # P5 / A12: an optional brief must ride through to the Celery task kwargs.
+    src = make_png(_temp_dirs["INPUT_DIR"], "brief_test.png")
+    mock_task = MagicMock()
+    mock_task.id = "tid"
+
+    with patch("backend.celery_app.celery_app.send_task", return_value=mock_task) as send:
+        svc.dispatch_processing(image_path=str(src), persona="Jennie", brief="golden hour mood")
+
+    task_kwargs = send.call_args.kwargs["kwargs"]
+    assert task_kwargs["brief"] == "golden hour mood"
 
 
 def test_dispatch_batch_returns_multiple_ids(svc, _temp_dirs):
@@ -88,6 +103,7 @@ def test_dispatch_batch_returns_multiple_ids(svc, _temp_dirs):
     with patch("backend.celery_app.celery_app.send_task", return_value=mock_task):
         ids = svc.dispatch_batch([str(p) for p in imgs], persona="Sephera")
     assert len(ids) == 3
+    assert all(set(item) == {"task_id", "run_id"} for item in ids)
 
 
 def test_get_task_status_pending(svc):
@@ -141,3 +157,119 @@ def test_input_thumbnail_generated(svc, _temp_dirs):
 def test_input_thumbnail_not_found(svc):
     result = svc.get_input_image_thumbnail("ghost.png")
     assert result is None
+
+
+# ---------------------------------------------------------------------------
+# get_active_tasks: a crashed task must be visible, not silently pruned
+# ---------------------------------------------------------------------------
+
+class _FakeRedis:
+    """Just enough Redis for the active-task registry."""
+
+    def __init__(self, members=(), meta=None):
+        self.members = set(members)
+        self.meta = dict(meta or {})
+
+    def smembers(self, key):
+        return set(self.members)
+
+    def sismember(self, key, member):
+        return member in self.members
+
+    def srem(self, key, member):
+        self.members.discard(member)
+
+    def get(self, key):
+        return self.meta.get(key)
+
+    def delete(self, key):
+        self.meta.pop(key, None)
+
+    def setex(self, key, ttl, value):
+        self.meta[key] = value
+
+
+def _registry(monkeypatch, task_id, state, meta, info=None):
+    """Point the service at a one-task registry and a stubbed Celery result."""
+    import json
+    from backend.services import image_processing as ip
+
+    redis = _FakeRedis([task_id], {ip._TASK_META_PREFIX + task_id: json.dumps(meta)})
+    monkeypatch.setattr(ip, "_redis_client", lambda: redis)
+
+    result = MagicMock()
+    result.state = state
+    result.info = info
+    monkeypatch.setattr(ip, "AsyncResult", lambda *a, **k: result)
+    return redis
+
+
+def test_active_tasks_lists_a_failed_task_with_its_error(svc, monkeypatch, _temp_dirs):
+    import json
+    from backend.services import image_processing as ip
+
+    redis = _registry(
+        monkeypatch, "boom", "FAILURE",
+        {"image_path": None, "dispatched_at": 100.0},
+        info=TypeError("expected str, bytes or os.PathLike object, not NoneType"),
+    )
+
+    tasks = svc.get_active_tasks()
+
+    # Pruning it on the first poll is what made the Generating tab go quiet.
+    assert [t["task_id"] for t in tasks] == ["boom"]
+    assert tasks[0]["state"] == "FAILURE"
+    assert "NoneType" in tasks[0]["status_message"]
+    assert "boom" in redis.members
+    # The death is stamped so the grace window is measured from the first sight
+    # of the failure, not from every poll.
+    assert json.loads(redis.meta[ip._TASK_META_PREFIX + "boom"])["failed_at"] > 0
+
+
+def test_active_tasks_prunes_a_failure_past_the_grace_window(svc, monkeypatch):
+    import time
+    from backend.services import image_processing as ip
+
+    redis = _registry(
+        monkeypatch, "old-boom", "FAILURE",
+        {"failed_at": time.time() - ip._FAILED_GRACE - 1},
+        info=RuntimeError("ComfyUI returned no execution id"),
+    )
+
+    assert svc.get_active_tasks() == []
+    assert redis.members == set()
+    assert ip._TASK_META_PREFIX + "old-boom" not in redis.meta
+
+
+def test_active_tasks_still_prunes_a_succeeded_task(svc, monkeypatch):
+    from backend.services import image_processing as ip
+
+    redis = _registry(monkeypatch, "done", "SUCCESS", {"dispatched_at": 1.0})
+
+    assert svc.get_active_tasks() == []
+    assert redis.members == set()
+
+
+def test_dismiss_task_clears_a_failed_task(svc, monkeypatch):
+    from backend.services import image_processing as ip
+
+    redis = _registry(monkeypatch, "boom", "FAILURE", {"failed_at": 1.0})
+
+    assert svc.dismiss_task("boom") is True
+    assert redis.members == set()
+    assert ip._TASK_META_PREFIX + "boom" not in redis.meta
+
+
+def test_dismiss_task_refuses_a_running_task(svc, monkeypatch):
+    _registry(monkeypatch, "busy", "QUEUEING", {"dispatched_at": 1.0})
+
+    # Dropping live work would blind every client to it — the registry is the
+    # only place a dispatched task is recorded.
+    with pytest.raises(ValueError, match="still queueing"):
+        svc.dismiss_task("busy")
+
+
+def test_dismiss_task_reports_an_unknown_id(svc, monkeypatch):
+    _registry(monkeypatch, "known", "FAILURE", {"failed_at": 1.0})
+
+    assert svc.dismiss_task("never-heard-of-it") is False

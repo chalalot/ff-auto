@@ -1,14 +1,6 @@
 // Config types
 export interface PersonaSummary {
   name: string
-  type: string
-  hair_color: string
-  hairstyles: string[]
-  lora_name: string
-}
-
-export interface PersonaConfig extends PersonaSummary {
-  lora_name: string
 }
 
 export interface PresetConfig {
@@ -21,10 +13,11 @@ export interface LastUsedConfig {
   vision_model?: string
   batch_limit?: number
   variations?: number
-  lora_name?: string
-  seed_strategy?: string
-  base_seed?: number
   workflow_type?: string
+  workflow_name?: string
+  // Image Generation only: 't2i' | 'i2i' (see GENERATION_MODES in CreatePanel).
+  generation_mode?: string
+  enhance_prompt?: boolean
 }
 
 // Workspace types
@@ -74,18 +67,82 @@ export interface WorkflowParameters {
   nodes: WorkflowParamNode[]
 }
 
+// The three workflow categories the Configuration sidebar offers.
+export type WorkflowType = 'image_generation' | 'image_upscaler' | 'multiangle_edit'
+
+/**
+ * One entry in the Workflow Type / Mode vocabulary, configured in
+ * Configure › Types rather than hardcoded here.
+ *
+ * `group` is the Type; kinds sharing a group become the Modes under it
+ * (image_generation → I2I / T2I). The flags drive the sidebar: `needs_image`
+ * decides whether Process can fire without a selected image, `uses_text`
+ * whether a prompt box is shown, `uses_ai` whether the prompt agent can be
+ * involved at all.
+ */
+export interface WorkflowKind {
+  value: string
+  label: string
+  group: string
+  group_label: string
+  needs_image: boolean
+  uses_text: boolean
+  uses_ai: boolean
+  hint: string
+}
+
+/** Which kinds a workflow file serves, and where its inputs are written. */
+export interface WorkflowTagEntry {
+  kinds: string[]
+  /** Node id the prompt is written to; null lets the dispatcher detect it. */
+  prompt_node?: string | null
+  /** Node id the source image is written to; null means detect. */
+  image_node?: string | null
+  /** Free text on what the workflow is good for. Empty when never written. */
+  note?: string
+}
+
+/** filename → entry. Untagged files are absent, not empty. */
+export type WorkflowTagMap = Record<string, WorkflowTagEntry>
+
+// ---------------------------------------------------------------------------
+// Workflow file management (the /workflows page)
+// ---------------------------------------------------------------------------
+
+/** One node of a ComfyUI API-format graph. Array-valued inputs are wiring. */
+export interface WorkflowGraphNode {
+  class_type: string
+  inputs: Record<string, unknown>
+  _meta?: { title?: string }
+}
+
+/** A whole API-format workflow: node id → node. */
+export type WorkflowGraph = Record<string, WorkflowGraphNode>
+
+export interface WorkflowSummary {
+  name: string
+  node_count: number
+  size_bytes: number
+  modified_at: number
+  /** False for files that fail to parse or aren't API format; `error` says why. */
+  valid: boolean
+  error?: string | null
+}
+
 export interface ProcessImageConfig {
-  image_path: string
+  // Omitted for text-to-image, where `brief` is the only input.
+  image_path?: string
   persona: string
   workflow_type: string
   vision_model: string
   variation_count: number
-  seed_strategy: string
-  base_seed: number
-  lora_name: string
-  // Which workflows/*.json graph to build from (backend defaults to workflow.json).
+  // Text the prompt agent writes *from* rather than a finished prompt. With no
+  // image_path this is the whole input (T2I with enhancement on).
+  brief?: string
+  // Which workflows/*.json graph to build from.
   workflow_name?: string
   // Per-run node-input overrides: { node_id: { input_key: value } }.
+  // Seeds, LoRA, dimensions, CLIP type are all edited through these.
   workflow_overrides?: Record<string, Record<string, unknown>>
 }
 
@@ -121,6 +178,7 @@ export interface ActiveTask {
   status_message: string
   progress: number
   image_path?: string
+  run_id?: string | null
   persona: string
   dispatched_at?: number
   task_type: string        // "image_process" | "caption_export"
@@ -140,7 +198,10 @@ export interface GalleryImage {
 export interface ImageMetadata {
   seed?: number
   prompt?: string
-  workflow?: string
+  /** Workflow file that produced the image; absent on older results. */
+  workflow?: string | null
+  /** The operator's note about that workflow, editable from the detail view. */
+  workflow_note?: string
   persona?: string
   ref_image?: string
 }

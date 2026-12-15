@@ -23,7 +23,7 @@ class VideoService:
         self.video_dir = Path(GlobalConfig.VIDEO_DIR)
         self.video_dir.mkdir(parents=True, exist_ok=True)
 
-        self.storage = VideoLogsStorage(str(self.video_dir / "video_logs.db"))
+        self.storage = VideoLogsStorage()
         self.kling_client = KlingClient()
         self.presets_path = self.video_dir / "kling_presets.json"
 
@@ -55,6 +55,8 @@ class VideoService:
         prompt: Optional[str],
         kling_settings: KlingSettings,
         batch_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+        created_by_member_id: Optional[str] = None,
     ) -> str:
         """Queue a video generation task on Kling and log it to DB."""
         task_id = self.kling_client.generate_video(
@@ -75,6 +77,8 @@ class VideoService:
             prompt=prompt or "",
             source_image_path=image_path,
             batch_id=batch_id,
+            project_id=project_id,
+            created_by_member_id=created_by_member_id,
         )
 
         logger.info(f"[VideoService] Queued Kling task {task_id} for {image_path}")
@@ -90,6 +94,8 @@ class VideoService:
         prompt: Optional[str],
         comfy_settings: "ComfyKlingSettings",
         batch_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+        created_by_member_id: Optional[str] = None,
     ) -> str:
         """
         Submit a video job to ComfyUI via kling.json workflow and dispatch a
@@ -119,6 +125,8 @@ class VideoService:
             source_image_path=image_path,
             batch_id=batch_id,
             filename_id="comfy",
+            project_id=project_id,
+            created_by_member_id=created_by_member_id,
         )
         logger.info(f"[VideoService] Queued ComfyUI Kling job {prompt_id} for {image_path}")
 
@@ -155,6 +163,7 @@ class VideoService:
                 try:
                     self.kling_client.download_video(video_url, str(local_file))
                     self.storage.update_result(task_id, str(local_file), "completed")
+                    self._review_queue_hook(task_id, completed=True, result_path=str(local_file))
                     logger.info(f"[VideoService] Downloaded video to {local_file}")
                 except Exception as e:
                     logger.error(f"[VideoService] Download failed for {task_id}: {e}")
@@ -169,6 +178,9 @@ class VideoService:
         }
         status = status_map.get(kling_status, kling_status)
 
+        if status == "failed":
+            self._review_queue_hook(task_id, completed=False, error=error_message)
+
         return VideoStatusResponse(
             task_id=task_id,
             status=status,
@@ -179,13 +191,25 @@ class VideoService:
             error_message=error_message,
         )
 
+    def _review_queue_hook(self, execution_id, *, completed, result_path=None, error=None):
+        try:
+            from backend.database.generation_requests_storage import GenerationRequestsStorage
+            storage = GenerationRequestsStorage()
+            if completed:
+                storage.mark_completed_by_execution(execution_id, result_path)
+            else:
+                storage.mark_failed_by_execution(execution_id, error or "generation failed")
+        except Exception as e:
+            logger.warning(f"[review-hook] failed for {execution_id}: {e}")
+
     # ------------------------------------------------------------------
     # Listing
     # ------------------------------------------------------------------
 
-    def list_videos(self, page: int = 1, per_page: int = 20) -> dict:
+    def list_videos(self, page: int = 1, per_page: int = 20,
+                    project_id: Optional[str] = None) -> dict:
         """Paginate video execution records from DB."""
-        all_records = self.storage.get_recent_executions(limit=1000)
+        all_records = self.storage.get_recent_executions(limit=1000, project_id=project_id)
         total = len(all_records)
         pages = math.ceil(total / per_page) if total else 1
         page = max(1, min(page, pages))

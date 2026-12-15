@@ -15,10 +15,29 @@ Sorted/
 processed/
 results/
 prompts/
+!prompts/
+prompts/*
+!prompts/agents/
+!prompts/agents/*.txt
+# Seed for the runtime-editable selector option lists (backend/services/config.py)
+!prompts/options.json
+# Which workflow file is which kind, and where its prompt/image go. Tracked so a
+# deployment arrives already tagged — an untagged deployment would show every
+# workflow under every type. Written by the UI, so expect it dirty on a host
+# where tags were edited (see deploy.md).
+!prompts/workflow_registry.json
 .agents/
-docs/
+docs/*
+!docs/superpowers/
+docs/superpowers/*
+!docs/superpowers/specs/
+!docs/superpowers/plans/
 z-image/
 tests/
+!tests/
+tests/*
+!tests/test_image_to_prompt_agent.py
+!tests/test_vision_llm.py
 
 # --- Python ---
 __pycache__/

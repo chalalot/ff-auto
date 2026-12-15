@@ -34,6 +34,11 @@ class UndoRequest(BaseModel):
     from_status: str  # "approved" | "disapproved"
 
 
+class DeleteRequest(BaseModel):
+    filenames: List[str]
+    status: str  # "pending" | "approved" | "disapproved"
+
+
 class DownloadZipRequest(BaseModel):
     filenames: Optional[List[str]] = None
     date: Optional[str] = None  # "YYYY-MM-DD" — download all for that date
@@ -53,5 +58,9 @@ class ImageMetadata(BaseModel):
     seed: Optional[int] = None
     prompt: Optional[str] = None
     persona: Optional[str] = None
+    # Which workflow file produced the image, and the operator's note about it.
+    # Null on images generated before the name was recorded.
+    workflow: Optional[str] = None
+    workflow_note: str = ""
     ref_image: Optional[str] = None
     raw_metadata: dict = {}

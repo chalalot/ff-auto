@@ -16,6 +16,7 @@ export const galleryApi = {
     status: GalleryStatus
     page?: number
     per_page?: number
+    project_id?: string
   } & GalleryFilters) =>
     apiClient.get<GalleryResponse>('/gallery/images', { params }).then(r => r.data),
 
@@ -45,8 +46,11 @@ export const galleryApi = {
   undo: (filenames: string[], fromStatus: 'approved' | 'disapproved') =>
     apiClient.post('/gallery/undo', { filenames, from_status: fromStatus }).then(r => r.data),
 
-  getStats: () =>
-    apiClient.get<GalleryStats>('/gallery/stats').then(r => r.data),
+  deleteImages: (filenames: string[], status: GalleryStatus) =>
+    apiClient.post('/gallery/delete', { filenames, status }).then(r => r.data),
+
+  getStats: (params?: { project_id?: string }) =>
+    apiClient.get<GalleryStats>('/gallery/stats', { params }).then(r => r.data),
 
   downloadZip: (filenames: string[]) =>
     apiClient.post('/gallery/download-zip', { filenames }, { responseType: 'blob' }).then(r => r.data),

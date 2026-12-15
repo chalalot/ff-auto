@@ -11,6 +11,7 @@ import type {
 import { Card } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { useProjectId } from '@/hooks/useProjectId'
 
 const pct = (rate: number) => `${(rate * 100).toFixed(0)}%`
 const STATUS_VARIANT: Record<string, string> = {
@@ -100,14 +101,18 @@ function Lightbox({ row, onClose }: { row: AnalysisRow; onClose: () => void }) {
 }
 
 export const AnalysisPage: React.FC = () => {
+  const projectId = useProjectId() ?? undefined
   const [status, setStatus] = useState<AnalysisStatusFilter>('all')
   const [evaluated, setEvaluated] = useState<EvaluatedFilter>('all')
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState<AnalysisRow | null>(null)
 
+  // Re-scoping to another project can shrink the result set; reset to page 1.
+  React.useEffect(() => { setPage(1) }, [projectId])
+
   const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['analysis', status, evaluated, page],
-    queryFn: () => analysisApi.list({ status, evaluated, page, per_page: 25 }),
+    queryKey: ['analysis', status, evaluated, page, projectId ?? 'all'],
+    queryFn: () => analysisApi.list({ status, evaluated, page, per_page: 25, project_id: projectId }),
     placeholderData: keepPreviousData,
   })
 

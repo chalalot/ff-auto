@@ -7,6 +7,8 @@ carry the value to the generator: the Celery dispatch and async_process_image.
 Self-contained: Celery, Redis, CrewAI, and the ComfyUI client are all faked, so
 no broker, network, or real data dir is touched.
 """
+from unittest.mock import MagicMock
+
 import pytest
 
 
@@ -88,74 +90,100 @@ def test_dispatch_processing_forwards_pipeline_type(monkeypatch):
         def setex(self, *a, **k):
             pass
 
+    class _FakeTraceStorage:
+        def create_run(self, *args, **kwargs):
+            return "run-1"
+
     monkeypatch.setattr(image_processing.celery_app, "send_task", fake_send_task)
     monkeypatch.setattr(image_processing, "_redis_client", lambda: _FakeRedis())
+    monkeypatch.setattr(image_processing, "PipelineRunsStorage", _FakeTraceStorage)
 
     svc = image_processing.ImageProcessingService()
-    task_id = svc.dispatch_processing(
+    dispatch = svc.dispatch_processing(
         image_path="/x/y.png",
         persona="Jennie",
         pipeline_type="image.unified",
         prepare=False,
     )
 
-    assert task_id == "task-1"
+    assert dispatch == {"task_id": "task-1", "run_id": "run-1"}
     assert captured["kwargs"]["pipeline_type"] == "image.unified"
+    assert captured["kwargs"]["run_id"] == "run-1"
+
+
+def test_dispatch_processing_continues_when_trace_storage_fails(monkeypatch):
+    from backend.services import image_processing
+
+    class _FakeTask:
+        id = "task-2"
+
+    class _BrokenTraceStorage:
+        def create_run(self, *args, **kwargs):
+            raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(
+        image_processing.celery_app,
+        "send_task",
+        lambda *args, **kwargs: _FakeTask(),
+    )
+    monkeypatch.setattr(image_processing, "_redis_client", lambda: MagicMock())
+    monkeypatch.setattr(image_processing, "PipelineRunsStorage", _BrokenTraceStorage)
+
+    dispatch = image_processing.ImageProcessingService().dispatch_processing(
+        image_path="/x/y.png", persona="Jennie", prepare=False
+    )
+
+    assert dispatch == {"task_id": "task-2", "run_id": None}
 
 
 # ---------------------------------------------------------------------------
-# Deepest hop: async_process_image -> client.generate_image
+# Deepest hop: async_process_image -> review queue row
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_async_process_image_forwards_pipeline_type_to_generate_image(monkeypatch):
-    from backend import tasks
+async def test_async_process_image_writes_review_request_with_pipeline_type(
+    monkeypatch, clean_tables
+):
+    from backend import tasks as tasks_module
+    from backend.database.generation_requests_storage import GenerationRequestsStorage
 
-    captured = {}
-
-    class _FakeWorkflow:
+    class FakeWorkflow:
         async def process(self, **kwargs):
             return {"generated_prompts": ["a prompt"]}
 
-    class _FakeClient:
+    class FakeClient:
         async def generate_image(self, **kwargs):
-            captured.update(kwargs)
-            return "exec-1"
-
-    class _FakeStorage:
-        def log_execution(self, **k):
-            pass
-
-        def log_failed_execution(self, **k):
-            pass
-
-    class _FakeTask:
-        def update_state(self, **k):
-            pass
+            raise AssertionError("pipeline must NOT dispatch — review queue only")
 
     monkeypatch.setattr(
-        tasks, "get_instances", lambda: (_FakeWorkflow(), _FakeClient(), _FakeStorage())
+        tasks_module, "get_instances",
+        lambda: (FakeWorkflow(), FakeClient(), MagicMock()),
     )
-    monkeypatch.setattr(tasks.download_execution_task, "apply_async", lambda *a, **k: None)
 
-    await tasks.async_process_image(
-        dest_image_path="/x/y.png",
-        persona="Jennie",
-        workflow_type="turbo",
+    result = await tasks_module.async_process_image(
+        dest_image_path="/tmp/img.png",
+        persona="p1",
+        workflow_type="image_generation",
         vision_model="gpt-4o",
         variation_count=1,
-        strength_model=0.8,
-        seed_strategy="random",
-        base_seed=0,
         width=1024,
-        height=1600,
-        lora_name="",
-        clip_model_type="qwen_image",
-        pipeline_type="image.unified",
-        task=_FakeTask(),
+        height=1024,
+        pipeline_type="image.pose_transfer",
+        workflow_overrides={"steps": 20},
+        workflow_name="pose.json",
+        task=MagicMock(),
     )
 
-    assert captured["pipeline_type"] == "image.unified"
+    assert result["success"] is True
+    assert result["queued_for_review"] == 1
+    row = GenerationRequestsStorage().get_request(result["request_ids"][0])
+    assert row["status"] == "pending_review"
+    assert row["provider"] == "comfy_image"
+    assert row["prompt"] == "a prompt"
+    assert row["workflow_name"] == "pose.json"
+    assert row["settings"]["pipeline_type"] == "image.pose_transfer"
+    assert row["settings"]["workflow_overrides"] == {"steps": 20}
+    assert row["settings"]["persona"] == "p1"
 
 
 # ---------------------------------------------------------------------------
@@ -171,15 +199,18 @@ def test_get_pipelines_lists_image_and_video(client):
     assert by_type["video.first_frame"]["available"] is False
 
 
-def test_get_parameters_for_image_pipeline(client):
+def test_get_parameters_for_image_pipeline(client, monkeypatch):
+    # No default workflow.json exists any more — point the pipeline template
+    # at one of the real workflow graphs.
+    monkeypatch.setenv("WORKFLOW_JSON_PATH", "workflows/Z-image-control-net.json")
     resp = client.get("/api/workspace/pipelines/image.unified/parameters")
     assert resp.status_code == 200
     body = resp.json()
     assert body["pipeline_type"] == "image.unified"
     assert len(body["nodes"]) > 0
-    # seed is present but locked
+    # Seeds are workflow-owned now — present and editable in the panel.
     seeds = [i for n in body["nodes"] for i in n["inputs"] if i["key"] == "seed"]
-    assert seeds and all(i["locked"] for i in seeds)
+    assert seeds and all(not i["locked"] for i in seeds)
 
 
 def test_get_parameters_unknown_pipeline_400(client):
@@ -226,42 +257,33 @@ def test_dispatch_forwards_workflow_overrides(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_async_process_image_forwards_workflow_overrides(monkeypatch):
-    from backend import tasks
-
-    calls = {}
+async def test_async_process_image_writes_workflow_overrides_to_settings(
+    monkeypatch, clean_tables
+):
+    from backend import tasks as tasks_module
+    from backend.database.generation_requests_storage import GenerationRequestsStorage
 
     class _FakeClient:
         async def generate_image(self, **kwargs):
-            calls.update(kwargs)
-            return "exec-1"
+            raise AssertionError("pipeline must NOT dispatch — review queue only")
 
     class _FakeWorkflow:
         async def process(self, **kwargs):
             return {"generated_prompts": ["a prompt"]}
 
-    class _FakeStorage:
-        def log_execution(self, **kwargs):
-            pass
-
-        def log_failed_execution(self, **kwargs):
-            pass
-
-    class _FakeTask:
-        def update_state(self, **kwargs):
-            pass
-
     monkeypatch.setattr(
-        tasks, "get_instances", lambda: (_FakeWorkflow(), _FakeClient(), _FakeStorage())
+        tasks_module, "get_instances",
+        lambda: (_FakeWorkflow(), _FakeClient(), MagicMock()),
     )
-    monkeypatch.setattr(tasks.download_execution_task, "apply_async", lambda *a, **k: None)
 
-    await tasks.async_process_image(
-        dest_image_path="/x.png", persona="emi", workflow_type="turbo",
-        vision_model="gpt-4o", variation_count=1, strength_model=0.8,
-        seed_strategy="random", base_seed=0, width=1024, height=1600,
-        lora_name="", clip_model_type="qwen_image", task=_FakeTask(),
-        pipeline_type="image.unified",
+    result = await tasks_module.async_process_image(
+        dest_image_path="/x.png", persona="emi", workflow_type="image_generation",
+        vision_model="gpt-4o", variation_count=1, width=1024, height=1600,
+        task=MagicMock(), pipeline_type="image.unified",
         workflow_overrides={"125": {"strength_model": 1.3}},
     )
-    assert calls["workflow_overrides"] == {"125": {"strength_model": 1.3}}
+
+    assert result["success"] is True
+    assert result["queued_for_review"] == 1
+    row = GenerationRequestsStorage().get_request(result["request_ids"][0])
+    assert row["settings"]["workflow_overrides"] == {"125": {"strength_model": 1.3}}

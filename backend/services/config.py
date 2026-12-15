@@ -21,50 +21,17 @@ class ConfigService:
         self.presets_dir = self.prompts_dir / "presets"
         self.presets_dir.mkdir(parents=True, exist_ok=True)
         self._config_manager = WorkflowConfigManager()
+        # Personas resolve through the config manager (lazy PROMPTS_DIR) so that
+        # listing, reading, and writing identity locks always share one directory.
+        self.personas_dir = Path(self._config_manager.PERSONAS_DIR)
 
     # ------------------------------------------------------------------
     # Personas
     # ------------------------------------------------------------------
 
     def list_personas(self) -> List[dict]:
-        names = self._config_manager.get_personas()
-        result = []
-        for name in names:
-            cfg = self._config_manager.get_persona_config(name)
-            result.append(
-                {
-                    "name": name,
-                    "type": cfg.get("type", "instagirl"),
-                    "hair_color": cfg.get("hair_color", ""),
-                    "hairstyles": cfg.get("hairstyles", []),
-                }
-            )
-        return result
-
-    def get_persona(self, name: str) -> Optional[dict]:
-        personas = self._config_manager.get_personas()
-        if name not in personas:
-            return None
-        cfg = self._config_manager.get_persona_config(name)
-        return {"name": name, **cfg}
-
-    def update_persona(self, name: str, data: dict) -> bool:
-        try:
-            self._config_manager.update_persona_config(name, data)
-            return True
-        except Exception as e:
-            logger.error(f"Failed to update persona {name}: {e}")
-            return False
-
-    def get_persona_types(self) -> List[str]:
-        return self._config_manager.get_persona_types()
-
-    def create_persona_type(self, type_name: str) -> bool:
-        try:
-            return self._config_manager.create_persona_template_structure(type_name)
-        except Exception as e:
-            logger.error(f"Failed to create persona type {type_name}: {e}")
-            return False
+        """Return the character roster — just names now."""
+        return [{"name": name} for name in self._config_manager.get_personas()]
 
     # ------------------------------------------------------------------
     # Presets
@@ -116,30 +83,55 @@ class ConfigService:
         return self.save_preset("_last_used", data)
 
     # ------------------------------------------------------------------
-    # Template files (prompts/templates/{type}/*.txt)
+    # Character identity locks (prompts/personas/{name}/identity_lock.txt)
+    # ------------------------------------------------------------------
+    # Each character has one preset "identity lock" — the fixed user-prompt text
+    # describing WHO the subject is. It is injected verbatim into every generated
+    # prompt. This replaces the old per-type persona_contract templates.
+
+    def get_identity_locks(self) -> Dict[str, str]:
+        """Return {persona_name: identity_lock_content} for every character."""
+        result = {}
+        for name in self._config_manager.get_personas():
+            path = self.personas_dir / name / "identity_lock.txt"
+            try:
+                result[name] = path.read_text(encoding="utf-8") if path.exists() else ""
+            except Exception as e:
+                logger.error(f"Failed to read {path}: {e}")
+                result[name] = ""
+        return result
+
+    def save_identity_lock(self, name: str, content: str) -> bool:
+        if name not in self._config_manager.get_personas():
+            return False
+        persona_dir = self.personas_dir / name
+        persona_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            (persona_dir / "identity_lock.txt").write_text(content, encoding="utf-8")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to write identity lock for {name}: {e}")
+            return False
+
+    # ------------------------------------------------------------------
+    # Global agent prompts (prompts/agents/*.txt) — the single system prompt
+    # and its task template, shared across every persona.
     # ------------------------------------------------------------------
 
-    TEMPLATE_FILES = [
-        "turbo_agent.txt",
-        "turbo_framework.txt",
-        "turbo_constraints.txt",
-        "turbo_example.txt",
-        "analyst_agent.txt",
-        "analyst_task.txt",
+    AGENT_PROMPT_FILES = [
+        "agent_system.txt",
+        "agent_instruction.txt",
+        # Mode directives substituted into {{MODE_DIRECTIVE}} in the instruction.
+        "mode_image_directive.txt",
+        "mode_brief_directive.txt",
     ]
 
-    def list_template_types(self) -> List[str]:
-        templates_dir = self.prompts_dir / "templates"
-        if not templates_dir.exists():
-            return []
-        return sorted(d.name for d in templates_dir.iterdir() if d.is_dir())
-
-    def get_template_files(self, type_name: str) -> Dict[str, str]:
-        """Return {filename: content} for all template files of a type."""
-        template_dir = self.prompts_dir / "templates" / type_name
+    def get_agent_prompts(self) -> Dict[str, str]:
+        """Return {filename: content} for the global agent prompts."""
+        agents_dir = self.prompts_dir / "agents"
         result = {}
-        for filename in self.TEMPLATE_FILES:
-            path = template_dir / filename
+        for filename in self.AGENT_PROMPT_FILES:
+            path = agents_dir / filename
             try:
                 result[filename] = path.read_text(encoding="utf-8") if path.exists() else ""
             except Exception as e:
@@ -147,44 +139,74 @@ class ConfigService:
                 result[filename] = ""
         return result
 
-    def save_template_file(self, type_name: str, filename: str, content: str) -> bool:
-        if filename not in self.TEMPLATE_FILES:
+    def save_agent_prompt(self, filename: str, content: str) -> bool:
+        if filename not in self.AGENT_PROMPT_FILES:
             return False
-        template_dir = self.prompts_dir / "templates" / type_name
-        template_dir.mkdir(parents=True, exist_ok=True)
+        agents_dir = self.prompts_dir / "agents"
+        agents_dir.mkdir(parents=True, exist_ok=True)
         try:
-            (template_dir / filename).write_text(content, encoding="utf-8")
+            (agents_dir / filename).write_text(content, encoding="utf-8")
             return True
         except Exception as e:
-            logger.error(f"Failed to write template {type_name}/{filename}: {e}")
+            logger.error(f"Failed to write agent prompt {filename}: {e}")
             return False
 
     # ------------------------------------------------------------------
-    # Static option lists (replaces Streamlit selectbox values)
+    # Selector option lists (prompts/options.json)
     # ------------------------------------------------------------------
+    # The lists live in prompts/options.json — the prompts dir is bind-mounted,
+    # so edits take effect without a rebuild or restart. The constants below are
+    # fallbacks for a missing/broken file, and the seed for the repo copy.
+
+    _DEFAULT_WORKFLOW_TYPES = ["image_generation", "image_upscaler", "multiangle_edit"]
+
+    _DEFAULT_VISION_MODELS = [
+        {"label": "ChatGPT (gpt-4o)", "value": "gpt-4o"},
+        {"label": "Grok (grok-4.3)", "value": "grok-4.3"},
+        {"label": "Gemini 2.5 Pro (gemini-2.5-pro)", "value": "gemini-2.5-pro"},
+        {"label": "Gemma 4 31B IT (gemma-4-31b-it)", "value": "gemma-4-31b-it"},
+    ]
+
+    _DEFAULT_CLIP_MODEL_TYPES = [
+        "stable_diffusion", "stable_cascade", "sd3", "stable_audio", "mochi",
+        "ltxv", "pixart", "cosmos", "lumina2", "wan", "hidream", "chroma",
+        "ace", "omnigen2", "qwen_image", "hunyuan_image", "flux2", "ovis", "longcat_image",
+    ]
+
+    @property
+    def _options_file(self) -> Path:
+        return self.prompts_dir / "options.json"
+
+    def _load_options(self) -> dict:
+        if not self._options_file.exists():
+            return {}
+        try:
+            data = json.loads(self._options_file.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception as e:
+            logger.error(f"Failed to load {self._options_file}: {e}")
+            return {}
+
+    def _option_list(self, key: str, default: list) -> list:
+        value = self._load_options().get(key)
+        if isinstance(value, list) and value:
+            return value
+        return default
 
     def get_workflow_types(self) -> List[str]:
-        return ["turbo", "standard"]
+        return self._option_list("workflow_types", self._DEFAULT_WORKFLOW_TYPES)
 
     def get_vision_models(self) -> List[Dict[str, str]]:
-        return [
-            {"label": "ChatGPT (gpt-4o)", "value": "gpt-4o"},
-            {"label": "Grok (grok-4.3)", "value": "grok-4.3"},
-            {"label": "Gemini 2.5 Pro (gemini-2.5-pro)", "value": "gemini-2.5-pro"},
-        ]
+        return self._option_list("vision_models", self._DEFAULT_VISION_MODELS)
 
     def get_clip_model_types(self) -> List[str]:
-        return [
-            "stable_diffusion", "stable_cascade", "sd3", "stable_audio", "mochi",
-            "ltxv", "pixart", "cosmos", "lumina2", "wan", "hidream", "chroma",
-            "ace", "omnigen2", "qwen_image", "hunyuan_image", "flux2", "ovis", "longcat_image",
-        ]
+        return self._option_list("clip_model_types", self._DEFAULT_CLIP_MODEL_TYPES)
 
     _BUILTIN_LORA_OPTIONS = [
         "khiemle__xz-comfy__jennie_turbo_v4.safetensors",
-        "khiemle__xz-comfy__jennie_turbo_outdoor_v1.safetensors",
-        "khiemle__xz-comfy__jennie_turbo_indoor_v1.safetensors",
-        "khiemle__xz-comfy__jennie_turbo_selfie_v2.safetensors",
+        "khiemle__xz-comfy__jennie_outdoor_v1.safetensors",
+        "khiemle__xz-comfy__jennie_indoor_v1.safetensors",
+        "khiemle__xz-comfy__jennie_selfie_v2.safetensors",
         "khiemle__xz-comfy__sephera_turbo_v6.safetensors",
         "khiemle__xz-comfy__sephera_turbo_v2_gymer.safetensors",
         "khiemle__xz-comfy__emi_turbo_v2.safetensors",
@@ -195,7 +217,7 @@ class ConfigService:
         "Macincesht__ff-loras__emi_v7.safetensors",
         "khiemle__xz-comfy__roxie_v3.safetensors",
         "khiemle__xz-comfy__roxie_v4_000001250.safetensors",
-        "khiemle__xz-comfy__Sephera%20v7.safetensors",
+        "khiemle__xz-comfy__Sephera_v7.safetensors",
     ]
 
     @property
@@ -211,10 +233,11 @@ class ConfigService:
             return []
 
     def get_lora_options(self) -> List[str]:
+        base = self._option_list("lora_options", self._BUILTIN_LORA_OPTIONS)
         custom = self._load_custom_loras()
-        seen = set(self._BUILTIN_LORA_OPTIONS)
+        seen = set(base)
         extras = [c for c in custom if c not in seen]
-        return self._BUILTIN_LORA_OPTIONS + extras
+        return base + extras
 
     def add_lora_option(self, name: str) -> List[str]:
         name = name.strip()

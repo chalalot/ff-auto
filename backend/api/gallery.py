@@ -10,6 +10,7 @@ from backend.models.gallery import (
     ApproveRequest,
     DisapproveRequest,
     UndoRequest,
+    DeleteRequest,
     DownloadZipRequest,
     GalleryStats,
     NotesRequest,
@@ -25,6 +26,7 @@ def list_images(
     status: str = Query("pending", pattern="^(pending|approved|disapproved)$"),
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
+    project_id: Optional[str] = Query(None),
     persona: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     date_from: Optional[str] = Query(None, pattern="^\\d{4}-\\d{2}-\\d{2}$"),
@@ -33,7 +35,7 @@ def list_images(
     svc: GalleryService = Depends(get_gallery_service),
 ):
     return svc.list_images(
-        status=status, page=page, per_page=per_page,
+        status=status, page=page, per_page=per_page, project_id=project_id,
         persona=persona, search=search,
         date_from=date_from, date_to=date_to, sort=sort,
     )
@@ -105,9 +107,19 @@ def undo_action(body: UndoRequest, svc: GalleryService = Depends(get_gallery_ser
     return svc.undo_action(body.filenames, body.from_status)
 
 
+@router.post("/delete")
+def delete_images(body: DeleteRequest, svc: GalleryService = Depends(get_gallery_service)):
+    if body.status not in ("pending", "approved", "disapproved"):
+        raise HTTPException(status_code=400, detail="Invalid status")
+    return svc.delete_images(body.filenames, body.status)
+
+
 @router.get("/stats", response_model=GalleryStats)
-def gallery_stats(svc: GalleryService = Depends(get_gallery_service)):
-    return svc.get_stats()
+def gallery_stats(
+    project_id: Optional[str] = Query(None),
+    svc: GalleryService = Depends(get_gallery_service),
+):
+    return svc.get_stats(project_id=project_id)
 
 
 @router.post("/download-zip")

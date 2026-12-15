@@ -32,6 +32,36 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 THUMBNAIL_MAX = 1024
 
 
+def ensure_thumbnail(original_path: Path, thumbnails_dir: Path) -> Optional[bytes]:
+    """Return thumbnail bytes for ``original_path``, generating and caching if
+    missing or stale.
+
+    Module-level so the Celery worker can pre-generate thumbnails the moment a
+    result image lands, instead of the first gallery view paying for a batch of
+    LANCZOS resizes.
+    """
+    if not original_path.exists():
+        return None
+    thumb_path = thumbnails_dir / f"thumb_{THUMBNAIL_MAX}_{original_path.name}"
+    if thumb_path.exists() and thumb_path.stat().st_mtime >= original_path.stat().st_mtime:
+        return thumb_path.read_bytes()
+
+    try:
+        thumbnails_dir.mkdir(parents=True, exist_ok=True)
+        with Image.open(original_path) as img:
+            if img.mode in ("RGBA", "P"):
+                img = img.convert("RGB")
+            img.thumbnail((THUMBNAIL_MAX, THUMBNAIL_MAX), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            data = buf.getvalue()
+            thumb_path.write_bytes(data)
+            return data
+    except Exception as e:
+        logger.error(f"Thumbnail generation failed for {original_path.name}: {e}")
+        return None
+
+
 class GalleryService:
     def __init__(self):
         self.output_dir = Path(GlobalConfig.OUTPUT_DIR)
@@ -84,6 +114,7 @@ class GalleryService:
         status: str = "pending",
         page: int = 1,
         per_page: int = 20,
+        project_id: Optional[str] = None,
         persona: Optional[str] = None,
         search: Optional[str] = None,
         date_from: Optional[str] = None,
@@ -92,6 +123,12 @@ class GalleryService:
     ) -> dict:
         directory = self._dir_for_status(status)
         all_files = self._scan_dir(directory)  # newest first
+        if project_id == "unassigned":
+            assigned = self.storage.get_assigned_result_basenames()
+            all_files = [(f, m) for f, m in all_files if f not in assigned]
+        elif project_id:
+            allowed = self.storage.get_project_result_basenames(project_id)
+            all_files = [(f, m) for f, m in all_files if f in allowed]
 
         persona_map = self.storage.get_persona_by_result_filename()
 
@@ -108,17 +145,17 @@ class GalleryService:
                     return False
             return True
 
-        filtered = [(f, m) for f, m in all_files if matches(f, m)]
+        all_files = [(f, m) for f, m in all_files if matches(f, m)]
         if sort == "oldest":
-            filtered.reverse()
+            all_files.reverse()
 
-        total = len(filtered)
+        total = len(all_files)
         pages = math.ceil(total / per_page) if total else 1
         page = max(1, min(page, pages))
 
         start = (page - 1) * per_page
         end = start + per_page
-        slice_ = filtered[start:end]
+        slice_ = all_files[start:end]
 
         items = []
         for filename, mtime in slice_:
@@ -144,27 +181,7 @@ class GalleryService:
     # ------------------------------------------------------------------
 
     def get_thumbnail(self, filename: str, status: str = "pending") -> Optional[bytes]:
-        original_path = self._dir_for_status(status) / filename
-        if not original_path.exists():
-            return None
-
-        thumb_path = self.thumbnails_dir / f"thumb_{THUMBNAIL_MAX}_{filename}"
-        if thumb_path.exists() and thumb_path.stat().st_mtime >= original_path.stat().st_mtime:
-            return thumb_path.read_bytes()
-
-        try:
-            with Image.open(original_path) as img:
-                if img.mode in ("RGBA", "P"):
-                    img = img.convert("RGB")
-                img.thumbnail((THUMBNAIL_MAX, THUMBNAIL_MAX), Image.Resampling.LANCZOS)
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=85)
-                data = buf.getvalue()
-                thumb_path.write_bytes(data)
-                return data
-        except Exception as e:
-            logger.error(f"Thumbnail generation failed for {filename}: {e}")
-            return None
+        return ensure_thumbnail(self._dir_for_status(status) / filename, self.thumbnails_dir)
 
     # ------------------------------------------------------------------
     # Metadata extraction
@@ -172,7 +189,15 @@ class GalleryService:
 
     def extract_metadata(self, filename: str, status: str = "pending") -> dict:
         path = self._dir_for_status(status) / filename
-        metadata = {"seed": None, "prompt": None, "persona": None, "ref_image": None, "raw_metadata": {}}
+        metadata = {
+            "seed": None,
+            "prompt": None,
+            "persona": None,
+            "workflow": None,
+            "workflow_note": "",
+            "ref_image": None,
+            "raw_metadata": {},
+        }
 
         try:
             with Image.open(path) as img:
@@ -191,12 +216,16 @@ class GalleryService:
                                 metadata["seed"] = inputs["noise_seed"]
                         if "text" in inputs and isinstance(inputs["text"], str):
                             text_nodes.append(inputs["text"])
-                    # The positive prompt is split across CLIPTextEncode nodes
-                    # ("#Subject" / "#Environment"). Join those sections so both
+                    # The positive prompt can be split across conditioning nodes
+                    # ("#Prompt" / "#Environment"). Join those sections so both
                     # are shown; otherwise fall back to the first text node.
                     sectioned = [t for t in text_nodes if t.strip().startswith("#")]
                     if sectioned:
-                        sectioned.sort(key=lambda t: 0 if t.strip().startswith("#Subject") else 1)
+                        sectioned.sort(
+                            key=lambda t: 0 if t.strip().lower().startswith(
+                                ("#prompt", "#subject")
+                            ) else 1
+                        )
                         metadata["prompt"] = "\n\n".join(t.strip() for t in sectioned)
                     elif text_nodes:
                         metadata["prompt"] = text_nodes[0]
@@ -208,7 +237,7 @@ class GalleryService:
             record = self.storage.get_execution_by_result_path(str(path))
             if record:
                 metadata["persona"] = record.get("persona")
-                # The DB holds the full prompt (both "#Subject" and "#Environment"
+                # The DB holds both "#Prompt" and "#Environment"
                 # sections). The embedded PNG workflow splits these across separate
                 # CLIPTextEncode nodes, so prefer the DB copy when available.
                 db_prompt = record.get("prompt")
@@ -217,10 +246,43 @@ class GalleryService:
                 ref_path = record.get("image_ref_path")
                 if ref_path and Path(ref_path).exists():
                     metadata["ref_image"] = ref_path
+                metadata["workflow"] = self._workflow_for(record)
         except Exception as e:
             logger.debug(f"Could not look up DB record for {filename}: {e}")
 
+        if metadata["workflow"]:
+            try:
+                from backend.services.workflow_registry import get_note
+
+                metadata["workflow_note"] = get_note(metadata["workflow"])
+            except Exception as e:
+                logger.debug(f"Could not read note for {metadata['workflow']}: {e}")
+
         return metadata
+
+    def _workflow_for(self, record: dict) -> Optional[str]:
+        """The workflow file behind an execution.
+
+        Images generated before ``image_logs.workflow_name`` existed have it
+        empty; for those, the review-queue row that dispatched the execution
+        still knows, so fall back to it rather than showing nothing.
+        """
+        name = record.get("workflow_name")
+        if name:
+            return name
+        execution_id = record.get("execution_id")
+        if not execution_id:
+            return None
+        try:
+            from backend.database.generation_requests_storage import (
+                GenerationRequestsStorage,
+            )
+
+            request = GenerationRequestsStorage().get_by_execution_id(execution_id)
+            return (request or {}).get("workflow_name")
+        except Exception as e:
+            logger.debug(f"Could not resolve workflow for {execution_id}: {e}")
+            return None
 
     def get_ref_image(self, filename: str, status: str = "pending") -> Optional[bytes]:
         path = self._dir_for_status(status) / filename
@@ -310,6 +372,42 @@ class GalleryService:
                 failed.append(fname)
         return {"moved": moved, "failed": failed}
 
+    def delete_images(self, filenames: List[str], status: str) -> dict:
+        """Permanently delete generated images from a status dir.
+
+        For each name we unlink the result image and its ``.txt`` sidecar, then
+        purge DB traces: the basename is spliced out of any execution row's
+        result path and matching evaluation rows are deleted. The shared
+        reference image is never touched. Delete is idempotent — a file already
+        gone still counts as success. Filenames are reduced to their basename
+        so a caller cannot escape the status dir via ``..``.
+        """
+        directory = self._dir_for_status(status)
+        deleted, failed = 0, []
+        for fname in filenames:
+            base = os.path.basename(fname)
+            if not base:
+                failed.append(fname)
+                continue
+            try:
+                img_path = directory / base
+                img_path.unlink(missing_ok=True)
+                img_path.with_suffix(".txt").unlink(missing_ok=True)
+                self.storage.remove_result_basename(base)
+                self._evaluations_storage().delete_by_basename(base)
+                deleted += 1
+            except Exception as e:
+                logger.error(f"Failed to delete {base}: {e}")
+                failed.append(fname)
+        return {"deleted": deleted, "failed": failed}
+
+    def _evaluations_storage(self):
+        # Imported lazily to keep the gallery service decoupled from the
+        # evaluations module at import time.
+        from backend.database.evaluations_storage import EvaluationsStorage
+
+        return EvaluationsStorage()
+
     def undo_action(self, filenames: List[str], from_status: str) -> dict:
         src_dir = self._dir_for_status(from_status)
         moved, failed = 0, []
@@ -325,11 +423,22 @@ class GalleryService:
     # Stats
     # ------------------------------------------------------------------
 
-    def get_stats(self) -> dict:
+    def get_stats(self, project_id: Optional[str] = None) -> dict:
         stats: Dict[str, Dict[str, int]] = {}
+
+        allowed: Optional[set] = None
+        excluded: Optional[set] = None
+        if project_id == "unassigned":
+            excluded = self.storage.get_assigned_result_basenames()
+        elif project_id:
+            allowed = self.storage.get_project_result_basenames(project_id)
 
         def _scan(directory: Path, approved: bool = False):
             for fname, mtime in self._scan_dir(directory):
+                if allowed is not None and fname not in allowed:
+                    continue
+                if excluded is not None and fname in excluded:
+                    continue
                 date_str = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
                 if date_str not in stats:
                     stats[date_str] = {"pending": 0, "approved": 0, "disapproved": 0}
