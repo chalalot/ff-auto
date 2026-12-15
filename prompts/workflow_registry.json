@@ -19,7 +19,8 @@
         "image_generation.i2i"
       ],
       "prompt_node": null,
-      "image_node": null
+      "image_node": null,
+      "note": "Best for copying composition (camera angle, pose) from references."
     },
     "ZIB-ZIT.json": {
       "kinds": [
@@ -27,7 +28,16 @@
         "image_generation.i2i"
       ],
       "prompt_node": null,
-      "image_node": null
+      "image_node": null,
+      "note": "Initial diffusion with Z-Image-Base for composition and lighting then finalized with Z-Image Turbo. Peer coloring  and quality with ZIT-EncodeLatent.\nSometime lose character identity"
+    },
+    "ZIT-EncodeLatent.json": {
+      "kinds": [
+        "image_generation.i2i"
+      ],
+      "prompt_node": null,
+      "image_node": null,
+      "note": "Encode reference image as initial latent. Best image color and lighting workflow so far."
     }
   }
 }
